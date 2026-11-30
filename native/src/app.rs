@@ -9,9 +9,12 @@ use crate::render::{self, Pictures};
 use crate::samples;
 use crate::storage;
 use base64::Engine;
-use canopy_ui::{CanopyApp, Host, Place, Receipt, SharedFile, color, font};
+use canopy_ui::{CanopyApp, Host, Job, Place, Receipt, SharedFile, color, font};
 use egui::{Color32, Rect, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A UUID-shaped id that differs from every other this program makes. It starts with the fast-changing part of the
@@ -174,8 +177,12 @@ pub struct Folio {
     undo: Vec<Project>,
     redo: Vec<Project>,
     edited_at: Option<Instant>,
+    /// Saving didn't work last time, which has been said.
+    unsaved: bool,
     show_projects: bool,
+    /// What to say, and what went wrong (which stays up).
     notice: Option<String>,
+    errors: Vec<String>,
     /// The elements picked on the slide (by id), the drag in progress, and the guides it is snapping to.
     picked: Vec<String>,
     drag: Option<canvas::Drag>,
@@ -198,8 +205,49 @@ pub struct Folio {
     show_references: bool,
     reference_look: (String, String),
     reference_pictures: std::collections::HashMap<String, Option<TextureHandle>>,
-    /// The picture files exports are written as.
+    /// The picture files exports are written as, and the exports being drawn.
     export_as: render::Picture,
+    exports: Vec<Exporting>,
+}
+
+/// An export being drawn in the background.
+struct Exporting {
+    id: String,
+    name: String,
+    /// How many slides it has, and how many are drawn.
+    slides: usize,
+    drawn: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    started: Instant,
+    result: Receiver<Result<PathBuf, String>>,
+}
+
+/// Draws some slides and writes them into `folder`: one as a picture, more as a ZIP of them. Counts them in `drawn`;
+/// nothing's written when it's stopped.
+fn draw(project: &Project, slides: &[usize], kind: render::Picture, folder: &Path, drawn: &AtomicUsize, stop: &AtomicBool) -> Result<PathBuf, String> {
+    let (name, ext) = (storage::safe_name(&project.name), kind.extension());
+    let mut pictures = Pictures::default();
+    let mut files = Vec::new();
+    for &slide in slides {
+        files.push(render::encode(project, slide, &mut pictures, kind)?);
+        drawn.fetch_add(1, Ordering::Relaxed);
+        if stop.load(Ordering::Relaxed) {
+            return Err("Stopped.".into());
+        }
+    }
+    let (file, bytes) = match files.as_mut_slice() {
+        [one] => (format!("{name}.{ext}"), std::mem::take(one)),
+        files => {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (i, bytes) in files.iter().enumerate() {
+                zip.start_file(format!("{:02}-{name}.{ext}", i + 1), zip::write::SimpleFileOptions::default()).map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut zip, bytes).map_err(|e| e.to_string())?;
+            }
+            (format!("{name}.zip"), zip.finish().map_err(|e| e.to_string())?.into_inner())
+        }
+    };
+    let written = canopy_ui::canopy_core::files::write_into(folder, &file, &bytes).map_err(|e| e.0)?;
+    Ok(folder.join(written))
 }
 
 impl Folio {
@@ -222,8 +270,10 @@ impl Folio {
             undo: Vec::new(),
             redo: Vec::new(),
             edited_at: None,
+            unsaved: false,
             show_projects: false,
             notice: None,
+            errors: Vec::new(),
             picked: Vec::new(),
             drag: None,
             guides: Vec::new(),
@@ -240,6 +290,7 @@ impl Folio {
             reference_look: (String::new(), String::new()),
             reference_pictures: Default::default(),
             export_as: render::Picture::default(),
+            exports: Vec::new(),
         }
     }
 
@@ -372,8 +423,8 @@ impl Folio {
             match taken {
                 Ok(()) => receipt.accepted += 1,
                 Err(error) => {
+                    host.error(format!("{}: {error}", file.name));
                     receipt.skipped.push(file.name);
-                    receipt.note = Some(error);
                 }
             }
         }
@@ -425,7 +476,7 @@ impl Folio {
                 if let Some(project) = start {
                     match self.open(project) {
                         Ok(()) => self.edited_at = Some(Instant::now()),
-                        Err(error) => self.notice = Some(error),
+                        Err(error) => self.errors.push(error),
                     }
                     ui.close();
                 }
@@ -462,7 +513,7 @@ impl Folio {
                 match self.save().and_then(|()| self.give_back(host)) {
                     Ok(Some(text)) => host.toast(text),
                     Ok(None) => host.toast("Folio project saved".into()),
-                    Err(error) => host.toast(error),
+                    Err(error) => host.error(error),
                 }
             }
             if ui
@@ -486,10 +537,10 @@ impl Folio {
                                 project.extra.remove("libraryId");
                                 match self.open(project) {
                                     Ok(()) => self.edited_at = Some(Instant::now()),
-                                    Err(error) => self.notice = Some(error),
+                                    Err(error) => self.errors.push(error),
                                 }
                             }
-                            Err(error) => self.notice = Some(error),
+                            Err(error) => self.errors.push(error),
                         }
                     }
                 }
@@ -508,10 +559,10 @@ impl Folio {
                             .and_then(|json| {
                                 std::fs::write(&path, json).map_err(|e| e.to_string())
                             });
-                        self.notice = Some(match written {
-                            Ok(()) => "Project file saved.".into(),
-                            Err(error) => error,
-                        });
+                        match written {
+                            Ok(()) => self.notice = Some("Project file saved.".into()),
+                            Err(error) => self.errors.push(format!("{} couldn't be written: {error}", path.display())),
+                        }
                     }
                 }
             });
@@ -523,10 +574,10 @@ impl Folio {
                 let pixmap = render::slide(&self.project, self.selected.min(self.project.slides.len() - 1), &mut self.pictures).0;
                 // Plain RGBA, so a transparent slide stays see-through where the paste supports it.
                 let picture = arboard::ImageData { width: pixmap.width() as usize, height: pixmap.height() as usize, bytes: render::unpremultiplied(&pixmap).into() };
-                host.toast(match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_image(picture)) {
-                    Ok(()) => "Slide copied".into(),
-                    Err(error) => format!("Couldn't copy the slide: {error}"),
-                });
+                match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_image(picture)) {
+                    Ok(()) => host.toast("Slide copied".into()),
+                    Err(error) => host.error(format!("Couldn't copy the slide: {error}")),
+                }
             }
             let kind = self.export_as.name();
             if ui
@@ -534,14 +585,14 @@ impl Folio {
                 .on_hover_text(format!("This slide as a {kind}, into Files"))
                 .clicked()
             {
-                self.export(host, Some(self.selected));
+                self.export(Some(self.selected));
             }
             if ui
                 .button("Export carousel")
                 .on_hover_text(format!("Every slide as numbered {kind}s in a ZIP (one slide: a {kind})"))
                 .clicked()
             {
-                self.export(host, None);
+                self.export(None);
             }
             let see_through = self.project.slides.iter().any(|s| s.transparent);
             egui::ComboBox::from_id_salt("folio-export-as")
@@ -566,53 +617,69 @@ impl Folio {
     }
 
     /// Electron Folio's exports: one slide as `<name>.png`; a carousel as `<name>.zip` of `01-<name>.png`… (or
-    /// `.webp` / `.jpg`, as picked beside the buttons).
-    fn export(&mut self, host: &mut dyn Host, only: Option<usize>) {
-        let name = storage::safe_name(&self.project.name);
-        let slides: Vec<usize> =
-            only.map_or_else(|| (0..self.project.slides.len()).collect(), |i| vec![i]);
-        let result = (|| -> Result<std::path::PathBuf, String> {
-            std::fs::create_dir_all(&self.place.exports_dir).map_err(|e| e.to_string())?;
-            let kind = self.export_as;
-            let ext = kind.extension();
-            let pngs: Vec<Vec<u8>> = slides
-                .iter()
-                .map(|&i| render::encode(&self.project, i, &mut self.pictures, kind))
-                .collect::<Result<_, _>>()?;
-            if pngs.len() == 1 {
-                let path = self
-                    .place
-                    .exports_dir
-                    .join(canopy_ui::canopy_core::files::unique_name(
-                        &self.place.exports_dir,
-                        &format!("{name}.{ext}"),
-                    ));
-                std::fs::write(&path, &pngs[0]).map_err(|e| e.to_string())?;
-                return Ok(path);
+    /// `.webp` / `.jpg`, as picked beside the buttons). It's drawn in the background, as it is now.
+    fn export(&mut self, only: Option<usize>) {
+        let slides: Vec<usize> = only.map_or_else(|| (0..self.project.slides.len()).collect(), |i| vec![i]);
+        let (drawn, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (send, result) = channel();
+        self.exports.push(Exporting {
+            id: format!("export-{}", new_id()),
+            name: storage::safe_name(&self.project.name),
+            slides: slides.len(),
+            drawn: drawn.clone(),
+            stop: stop.clone(),
+            started: Instant::now(),
+            result,
+        });
+        let (project, folder, kind) = (self.project.clone(), self.place.exports_dir.clone(), self.export_as);
+        std::thread::spawn(move || {
+            let _ = send.send(draw(&project, &slides, kind, &folder, &drawn, &stop));
+        });
+    }
+
+    /// Takes in the exports that are over.
+    fn finish_exports(&mut self, host: &mut dyn Host) {
+        self.exports.retain(|export| {
+            let result = match export.result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => Err("It stopped unexpectedly.".into()),
+            };
+            match result {
+                Ok(path) => host.exported(path),
+                Err(_) if export.stop.load(Ordering::Relaxed) => host.toast(format!("Stopped exporting {}", export.name)),
+                Err(error) => host.error(format!("{} couldn't be exported: {error}", export.name)),
             }
-            let path = self
-                .place
-                .exports_dir
-                .join(canopy_ui::canopy_core::files::unique_name(
-                    &self.place.exports_dir,
-                    &format!("{name}.zip"),
-                ));
-            let mut zip =
-                zip::ZipWriter::new(std::fs::File::create(&path).map_err(|e| e.to_string())?);
-            for (i, png) in pngs.iter().enumerate() {
-                zip.start_file(
-                    format!("{:02}-{name}.{ext}", i + 1),
-                    zip::write::SimpleFileOptions::default(),
-                )
-                .map_err(|e| e.to_string())?;
-                std::io::Write::write_all(&mut zip, png).map_err(|e| e.to_string())?;
+            false
+        });
+    }
+
+    /// Saves a moment after the last edit.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.edited_at else { return };
+        if at.elapsed() <= Duration::from_millis(800) {
+            return ctx.request_repaint_after(Duration::from_millis(850));
+        }
+        match self.save() {
+            Ok(()) => self.unsaved = false,
+            Err(error) => {
+                // It's tried again in a few seconds, which only has to be said once.
+                self.edited_at = Some(Instant::now() + Duration::from_secs(4));
+                if !std::mem::replace(&mut self.unsaved, true) {
+                    self.errors.push(format!("{} couldn't be saved: {error}", self.project.name));
+                }
+                ctx.request_repaint_after(Duration::from_secs(5));
             }
-            zip.finish().map_err(|e| e.to_string())?;
-            Ok(path)
-        })();
-        match result {
-            Ok(path) => host.exported(path),
-            Err(error) => host.toast(error),
+        }
+    }
+
+    /// Passes on what there is to say.
+    fn tell(&mut self, host: &mut dyn Host) {
+        if let Some(notice) = self.notice.take() {
+            host.toast(notice);
+        }
+        for error in self.errors.drain(..) {
+            host.error(error);
         }
     }
 
@@ -842,7 +909,7 @@ impl Folio {
                                     slide.image = url
                                 }
                             }
-                            Err(error) => self.notice = Some(error),
+                            Err(error) => self.errors.push(error),
                         }
                     }
                 }
@@ -1209,7 +1276,7 @@ impl Folio {
             } else {
                 match self.open(samples::navy(&mut new_id)) {
                     Ok(()) => self.edited_at = Some(Instant::now()),
-                    Err(error) => self.notice = Some(error),
+                    Err(error) => self.errors.push(error),
                 }
             }
             self.show_references = false;
@@ -1452,7 +1519,7 @@ impl Folio {
             if let Err(error) =
                 storage::load_document(&self.place, &id).and_then(|project| self.open(project))
             {
-                self.notice = Some(error);
+                self.errors.push(error);
             }
             self.show_projects = false;
         } else if modal.should_close() {
@@ -1564,7 +1631,7 @@ impl CanopyApp for Folio {
                 )
             })();
             if let Err(error) = result {
-                self.notice = Some(error);
+                self.errors.push(error);
             }
         } else if keys && ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Paste(_)))) {
             // No picture on the clipboard: Ctrl+V pastes the elements copied here.
@@ -1575,7 +1642,7 @@ impl CanopyApp for Folio {
             match self.save().and_then(|()| self.give_back(host)) {
                 Ok(Some(text)) => host.toast(text),
                 Ok(None) => {}
-                Err(error) => host.toast(error),
+                Err(error) => host.error(error),
             }
         }
         let rect = ui.max_rect();
@@ -1614,9 +1681,7 @@ impl CanopyApp for Folio {
         self.layouts_window(ui);
         self.preview_window(ui);
         self.references_window(ui);
-        if let Some(notice) = self.notice.take() {
-            host.toast(notice);
-        }
+        self.tell(host);
         if self.project != before {
             // Typing and dragging make one undo step until the keyboard or pointer rests.
             if self.undo.last() != Some(&before) {
@@ -1627,15 +1692,30 @@ impl CanopyApp for Folio {
             }
             self.redo.clear();
             self.edited_at = Some(Instant::now());
+            ui.ctx().request_repaint_after(Duration::from_millis(850));
         }
-        match self.edited_at {
-            Some(at) if at.elapsed() > Duration::from_millis(800) => {
-                if let Err(error) = self.save() {
-                    host.toast(format!("Folio couldn't save: {error}"));
-                }
-            }
-            Some(_) => ui.ctx().request_repaint_after(Duration::from_millis(850)),
-            None => {}
+        if !self.exports.is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn tick(&mut self, ctx: &egui::Context, host: &mut dyn Host) {
+        self.finish_exports(host);
+        self.autosave(ctx);
+        self.tell(host);
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        let job = |export: &Exporting| Job {
+            progress: (export.slides > 1).then(|| export.drawn.load(Ordering::Relaxed) as f32 / export.slides as f32),
+            ..Job::new(&export.id, format!("Exporting {}", export.name), export.started)
+        };
+        self.exports.iter().map(job).collect()
+    }
+
+    fn stop_job(&mut self, id: &str) {
+        if let Some(export) = self.exports.iter().find(|export| export.id == id) {
+            export.stop.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1669,22 +1749,21 @@ impl CanopyApp for Folio {
                     let from = app_name(&request.app);
                     self.edit_picture(request).map(|()| from)
                 });
-            host.toast(match opened {
-                Ok(from) => format!("Editing the picture from {from}: Save sends it back"),
-                Err(error) => error,
-            });
+            match opened {
+                Ok(from) => host.toast(format!("Editing the picture from {from}: Save sends it back")),
+                Err(error) => host.error(error),
+            }
             return;
         }
         if let Err(error) =
             storage::load_document(&self.place, id).and_then(|project| self.open(project))
         {
-            host.toast(error);
+            host.error(error);
         }
     }
 
     fn save(&mut self) -> Result<(), String> {
         // Write the recovery first so a project-folder failure still leaves the current work available.
-        self.edited_at = None;
         let named = self.project.extra.contains_key("folderFileName");
         storage::save_recovery(&self.place, &self.project)?;
         storage::save(&self.place, &mut self.project, new_id)?;
@@ -1693,6 +1772,8 @@ impl CanopyApp for Folio {
             // takes that copy for a new project and saves it a second time.
             storage::save_recovery(&self.place, &self.project)?;
         }
+        // Only now: what couldn't be saved still has to be.
+        self.edited_at = None;
         Ok(())
     }
 
@@ -1703,6 +1784,105 @@ impl CanopyApp for Folio {
 
 #[cfg(test)]
 mod tests {
+    use super::{Duration, Host, Instant, Path, PathBuf, Place};
+    use canopy_ui::CanopyApp;
+
+    /// A host that keeps what it's told.
+    #[derive(Default)]
+    struct Heard {
+        toasts: Vec<String>,
+        errors: Vec<String>,
+        exported: Vec<PathBuf>,
+    }
+
+    impl Host for Heard {
+        fn toast(&mut self, text: String) {
+            self.toasts.push(text);
+        }
+        fn exported(&mut self, path: PathBuf) {
+            self.exported.push(path);
+        }
+        fn error(&mut self, text: String) {
+            self.errors.push(text);
+        }
+    }
+
+    fn place(root: &Path) -> Place {
+        Place { space: None, projects_dir: root.join("projects"), data_dir: root.join("data"), exports_dir: root.join("Files") }
+    }
+
+    /// Ticks, as Canopy does with Folio out of sight, until its exports are done.
+    fn finish_exports(app: &mut super::Folio, host: &mut dyn Host) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !app.jobs().is_empty() && Instant::now() < until {
+            app.tick(&egui::Context::default(), host);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.jobs().is_empty(), "still exporting");
+    }
+
+    #[test]
+    fn a_carousel_is_exported_out_of_sight_as_it_was_and_can_be_stopped() {
+        let root = std::env::temp_dir().join(format!("folio-export-{}", super::new_id()));
+        let mut app = super::Folio::new(place(&root));
+        let project = super::Project { name: "Trip".into(), ..super::Project::starter(&mut super::new_id) };
+        let slides = project.slides.len();
+        assert!(slides > 1);
+        app.open(project).unwrap();
+        let mut host = Heard::default();
+        app.export(None);
+        let jobs = app.jobs();
+        assert_eq!((jobs.len(), jobs[0].title.as_str(), jobs[0].stops), (1, "Exporting Trip", true));
+        assert!(jobs[0].progress.is_some());
+        // What's changed by then isn't in it.
+        app.project.slides.truncate(1);
+        finish_exports(&mut app, &mut host);
+        assert_eq!((host.exported.as_slice(), host.errors.len()), ([root.join("Files").join("Trip.zip")].as_slice(), 0));
+        let zip = zip::ZipArchive::new(std::fs::File::open(&host.exported[0]).unwrap()).unwrap();
+        assert_eq!(zip.len(), slides);
+
+        app.export(Some(0));
+        assert!(app.jobs()[0].progress.is_none(), "one slide is all or nothing");
+        app.stop_job("another one");
+        assert!(!app.exports[0].stop.load(super::Ordering::Relaxed));
+        app.stop_job(&app.jobs()[0].id);
+        finish_exports(&mut app, &mut host);
+        // It may have been done by then, but it was stopped or written, not both.
+        let written = root.join("Files").join("Trip.png").is_file();
+        assert_eq!(host.toasts.contains(&"Stopped exporting Trip".to_owned()), !written);
+
+        // Somewhere it can't be written, it says why.
+        std::fs::remove_dir_all(root.join("Files")).unwrap();
+        std::fs::write(root.join("Files"), "").unwrap();
+        app.export(Some(0));
+        finish_exports(&mut app, &mut host);
+        assert!(host.errors.len() == 1 && host.errors[0].starts_with("Trip couldn't be exported: "), "{:?}", host.errors);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn edits_that_cannot_be_saved_are_kept_and_it_says_so_once() {
+        let root = std::env::temp_dir().join(format!("folio-unsaved-{}", super::new_id()));
+        let mut app = super::Folio::new(place(&root));
+        app.project.name = "Trip".into();
+        let projects = app.place.projects_dir.clone();
+        let _ = std::fs::remove_dir_all(&projects);
+        // A file where the folder should be.
+        std::fs::write(&projects, "").unwrap();
+        let (ctx, mut host) = (egui::Context::default(), Heard::default());
+        app.edited_at = Some(Instant::now() - Duration::from_secs(1));
+        for _ in 0..3 {
+            app.tick(&ctx, &mut host);
+            app.edited_at = app.edited_at.map(|_| Instant::now() - Duration::from_secs(1));
+        }
+        assert!(host.errors.len() == 1 && host.errors[0].starts_with("Trip couldn't be saved"), "{:?}", host.errors);
+        assert!(app.save().is_err() && app.edited_at.is_some(), "it still has to be saved");
+        std::fs::remove_file(&projects).unwrap();
+        app.tick(&ctx, &mut host);
+        assert!(app.edited_at.is_none() && !app.unsaved);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn failed_save_does_not_switch_projects_or_overwrite_recovery() {
         use canopy_ui::{Place, SpaceInfo};
@@ -1886,7 +2066,8 @@ mod tests {
         let mut host = TestHost::default();
         for kind in super::render::Picture::ALL {
             app.export_as = kind;
-            app.export(&mut host, Some(0));
+            app.export(Some(0));
+            finish_exports(&mut app, &mut host);
         }
         assert!(host.1.is_empty(), "{:?}", host.1);
         let [png, webp, jpg] = host.0.as_slice() else { panic!("{:?}", host.0) };
@@ -1911,7 +2092,8 @@ mod tests {
 
         // The carousel: a ZIP of numbered see-through PNGs, the template layout's included.
         app.export_as = super::render::Picture::Png;
-        app.export(&mut host, None);
+        app.export(None);
+        finish_exports(&mut app, &mut host);
         let zip_path = host.0.last().unwrap();
         assert_eq!(zip_path.extension().unwrap(), "zip");
         let mut zip = zip::ZipArchive::new(std::fs::File::open(zip_path).unwrap()).unwrap();
